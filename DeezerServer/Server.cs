@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Net;
 using System.Text;
 using System.Threading;
+using System.Collections.Concurrent;
+using System.Threading.Tasks;
 
 namespace DeezerServer
 {
@@ -10,11 +12,19 @@ namespace DeezerServer
     {
         private readonly HttpListener _listener;
 
-        private readonly Queue<ServerRequest> _pendingRequests = new Queue<ServerRequest>();
-        private readonly object _queueSync = new object();
+        private readonly ConcurrentQueue<ServerRequest> _pendingRequests = new ConcurrentQueue<ServerRequest>();
 
-        private readonly List<Thread> _workerThreads = new List<Thread>();
-        private readonly int _workerCount = 4;
+        private readonly SemaphoreSlim _requestSignal = new SemaphoreSlim(0);
+
+        private readonly SemaphoreSlim _parallelismLimiter = new SemaphoreSlim(4);
+
+        private readonly List<Task> _processingTasks = new List<Task>();
+
+        private readonly object _tasksSync = new object();
+
+        private Task? _dispatcherTask;
+
+        private readonly int _maxParallelRequests = 4;
 
         private volatile bool _running;
         private int _lastRequestId = 0;
@@ -25,22 +35,23 @@ namespace DeezerServer
             _listener.Prefixes.Add(prefix);
         }
 
-        public void Start()
+        public async Task StartAsync()
         {
             _running = true;
 
-            StartWorkers();
-
             _listener.Start();
 
+            _dispatcherTask = Task.Run(DispatcherLoopAsync);
+
             Logger.Info("Server sluša zahteve na http://localhost:5050/");
-            Logger.Info($"Pokrenuto worker niti: {_workerCount}");
+            Logger.Info($"Maksimalan broj paralelnih obrada: {_maxParallelRequests}");
 
             while (_running)
             {
                 try
                 {
-                    HttpListenerContext context = _listener.GetContext();
+                    HttpListenerContext context = await _listener.GetContextAsync();
+
                     HandleClientContext(context);
                 }
                 catch (HttpListenerException)
@@ -71,29 +82,7 @@ namespace DeezerServer
 
             _listener.Close();
 
-            lock (_queueSync)
-            {
-                Monitor.PulseAll(_queueSync);
-            }
-
-            foreach (Thread worker in _workerThreads)
-            {
-                worker.Join();
-            }
-        }
-
-        private void StartWorkers()
-        {
-            for (int i = 1; i <= _workerCount; i++)
-            {
-                int workerId = i;
-
-                Thread worker = new Thread(() => WorkerLoop(workerId));
-                worker.Name = $"Worker {workerId}";
-                worker.Start();
-
-                _workerThreads.Add(worker);
-            }
+            _requestSignal.Release();
         }
 
         private void HandleClientContext(HttpListenerContext context)
@@ -171,61 +160,77 @@ namespace DeezerServer
 
         private void AddToQueue(ServerRequest request)
         {
-            lock (_queueSync)
-            {
-                _pendingRequests.Enqueue(request);
+            _pendingRequests.Enqueue(request);
 
-                Logger.Info(
-                    $"Request {request.Id} dodat u red. Query = {request.Query}. Trenutno u redu: {_pendingRequests.Count}"
-                );
+            Logger.Info(
+                $"Request {request.Id} dodat u red. Query = {request.Query}. Trenutno u redu: {_pendingRequests.Count}"
+            );
 
-                Monitor.Pulse(_queueSync);
-            }
+            _requestSignal.Release();
         }
 
-        private void WorkerLoop(int workerId)
+        private async Task DispatcherLoopAsync()
         {
-            Logger.Info($"Worker {workerId} je pokrenut.");
+            Logger.Info("Dispatcher task je pokrenut.");
 
-            while (true)
+            while (_running || !_pendingRequests.IsEmpty)
             {
-                ServerRequest request;
+                await _requestSignal.WaitAsync();
 
-                lock (_queueSync)
+                while (_pendingRequests.TryDequeue(out ServerRequest? request))
                 {
-                    while (_running && _pendingRequests.Count == 0)
+                    await _parallelismLimiter.WaitAsync();
+
+                    Task processingTask = Task.Run(async () =>
                     {
-                        Monitor.Wait(_queueSync);
+                        try
+                        {
+                            await ProcessRequestAsync(request);
+                        }
+                        finally
+                        {
+                            _parallelismLimiter.Release();
+                        }
+                    });
+
+                    lock (_tasksSync)
+                    {
+                        _processingTasks.Add(processingTask);
                     }
 
-                    if (!_running && _pendingRequests.Count == 0)
+                    _ = processingTask.ContinueWith(task =>
                     {
-                        Logger.Info($"Worker {workerId} se zaustavlja.");
-                        return;
-                    }
+                        lock (_tasksSync)
+                        {
+                            _processingTasks.Remove(processingTask);
+                        }
 
-                    request = _pendingRequests.Dequeue();
-
-                    Logger.Info(
-                        $"Worker {workerId} preuzeo Request {request.Id}. Preostalo u redu: {_pendingRequests.Count}"
-                    );
+                        if (task.Exception != null)
+                        {
+                            Logger.Error("Task za obradu zahteva se završio greškom: " + task.Exception.GetBaseException().Message);
+                        }
+                        else
+                        {
+                            Logger.Info($"Task za Request {request.Id} je završen kroz ContinueWith.");
+                        }
+                    });
                 }
-
-                ProcessRequest(workerId, request);
             }
+
+            Logger.Info("Dispatcher task se zaustavlja.");
         }
 
-        private void ProcessRequest(int workerId, ServerRequest request)
+        private async Task ProcessRequestAsync(ServerRequest request)
         {
             try
             {
                 Logger.Info(
-                    $"Worker {workerId} obrađuje Request {request.Id}. Query = {request.Query}"
+                    $"Task obrađuje Request {request.Id}. Query = {request.Query}"
                 );
 
-                var result = DeezerService.SearchToHtml(request.Query, request.Id);
+                var result = await DeezerService.SearchToHtmlAsync(request.Query, request.Id);
 
-                SendResponse(
+                await SendResponseAsync(
                     request.Context,
                     result.Html,
                     "text/html; charset=utf-8",
@@ -233,7 +238,7 @@ namespace DeezerServer
                 );
 
                 Logger.Info(
-                    $"Worker {workerId} završio Request {request.Id}. Status = {result.StatusCode}"
+                    $"Task završio Request {request.Id}. Status = {result.StatusCode}"
                 );
             }
             catch (Exception ex)
@@ -255,7 +260,7 @@ namespace DeezerServer
 
                 try
                 {
-                    SendResponse(
+                    await SendResponseAsync(
                         request.Context,
                         errorHtml,
                         "text/html; charset=utf-8",
@@ -281,6 +286,22 @@ namespace DeezerServer
             context.Response.ContentLength64 = buffer.Length;
 
             context.Response.OutputStream.Write(buffer, 0, buffer.Length);
+            context.Response.OutputStream.Close();
+        }
+        private async Task SendResponseAsync(
+            HttpListenerContext context,
+            string content,
+            string contentType,
+            int statusCode)
+        {
+            byte[] buffer = Encoding.UTF8.GetBytes(content);
+
+            context.Response.StatusCode = statusCode;
+            context.Response.ContentType = contentType;
+            context.Response.ContentLength64 = buffer.Length;
+
+            await context.Response.OutputStream.WriteAsync(buffer, 0, buffer.Length);
+
             context.Response.OutputStream.Close();
         }
     }

@@ -4,7 +4,6 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
-using System.Threading;
 using System.Threading.Tasks;
 
 namespace DeezerServer
@@ -20,87 +19,113 @@ namespace DeezerServer
 
         private static readonly Queue<string> _cacheInsertOrder = new Queue<string>();
 
-        private static readonly HashSet<string> _queriesInProgress = new HashSet<string>();
+        private static readonly Dictionary<string, Task<CacheEntry>> _queriesInProgress = new Dictionary<string, Task<CacheEntry>>();
 
         private static readonly object _cacheSync = new object();
 
         private const long MaxCacheBytes = 2 * 1024 * 1024;
 
+        private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(1);
+
         private static long _currentCacheBytes = 0;
 
-        public static (string Html, int StatusCode) SearchToHtml(string query, int requestId)
+        public static async Task<(string Html, int StatusCode)> SearchToHtmlAsync(string query, int requestId)
         {
             string cacheKey = BuildCacheKey(query);
 
+            Task<CacheEntry>? loadingTask;
+            bool startedLoading = false;
+
             lock (_cacheSync)
             {
-                while (true)
+                RemoveExpiredCacheItems(requestId);
+
+                if (_cache.TryGetValue(cacheKey, out CacheEntry? cachedItem))
                 {
-                    if (_cache.TryGetValue(cacheKey, out CacheEntry cachedItem))
-                    {
-                        Logger.Info($"Request {requestId} CACHE HIT: {cacheKey}");
-                        ServerStats.CacheHit();
-                        return (cachedItem.Html, cachedItem.StatusCode);
-                    }
+                    Logger.Info($"Request {requestId} CACHE HIT: {cacheKey}");
+                    ServerStats.CacheHit();
 
-                    if (!_queriesInProgress.Contains(cacheKey))
-                    {
-                        _queriesInProgress.Add(cacheKey);
+                    return (cachedItem.Html, cachedItem.StatusCode);
+                }
 
-                        Logger.Info($"Request {requestId} CACHE MISS: {cacheKey}");
-                        ServerStats.CacheMiss();
-                        Logger.Info($"Request {requestId} starts loading result: {cacheKey}");
-
-                        break;
-                    }
-
+                if (_queriesInProgress.TryGetValue(cacheKey, out loadingTask))
+                {
                     Logger.Info($"Request {requestId} waits because query is already being loaded: {cacheKey}");
                     ServerStats.WaitingForResult();
-                    Monitor.Wait(_cacheSync);
+                }
+                else
+                {
+                    Logger.Info($"Request {requestId} CACHE MISS: {cacheKey}");
+                    ServerStats.CacheMiss();
+                    Logger.Info($"Request {requestId} starts loading result: {cacheKey}");
+
+                    loadingTask = LoadAndCacheAsync(cacheKey, query, requestId);
+                    _queriesInProgress[cacheKey] = loadingTask;
+                    startedLoading = true;
                 }
             }
 
+            CacheEntry entry = await loadingTask;
+
+            if (!startedLoading)
+            {
+                Logger.Info($"Request {requestId} received result from existing task: {cacheKey}");
+            }
+
+            return (entry.Html, entry.StatusCode);
+        }
+
+        private static async Task<CacheEntry> LoadAndCacheAsync(string cacheKey, string query, int requestId)
+        {
             try
             {
                 Logger.Info($"Request {requestId} FETCH START: {cacheKey}");
 
                 ServerStats.DeezerCall();
 
-                string json = CallDeezerAsync(query).GetAwaiter().GetResult();
+                string json = await CallDeezerAsync(query);
 
                 var result = ConvertJsonToHtml(json, query);
 
+                CacheEntry entry;
+
                 lock (_cacheSync)
                 {
-                    StoreInCache(cacheKey, result.Html, result.StatusCode, requestId);
-
-                    _queriesInProgress.Remove(cacheKey);
-                    Monitor.PulseAll(_cacheSync);
+                    entry = StoreInCache(cacheKey, result.Html, result.StatusCode, requestId);
                 }
 
                 Logger.Info($"Request {requestId} FETCH SUCCESS: {cacheKey}");
 
-                return result;
+                return entry;
             }
             catch
             {
-                lock (_cacheSync)
-                {
-                    _queriesInProgress.Remove(cacheKey);
-                    Monitor.PulseAll(_cacheSync);
-                }
-
                 ServerStats.Error();
 
                 Logger.Error($"Request {requestId} FETCH FAILED: {cacheKey}");
 
                 throw;
             }
+            finally
+            {
+                lock (_cacheSync)
+                {
+                    _queriesInProgress.Remove(cacheKey);
+                }
+            }
         }
 
-        private static void StoreInCache(string cacheKey, string html, int statusCode, int requestId)
+        private static CacheEntry StoreInCache(string cacheKey, string html, int statusCode, int requestId)
         {
             long itemSize = Encoding.UTF8.GetByteCount(html);
+
+            CacheEntry newItem = new CacheEntry
+            {
+                Html = html,
+                StatusCode = statusCode,
+                SizeBytes = itemSize,
+                CreatedAt = DateTime.UtcNow
+            };
 
             if (itemSize > MaxCacheBytes)
             {
@@ -110,20 +135,21 @@ namespace DeezerServer
 
                 ServerStats.CacheEviction();
 
-                return;
+                return newItem;
             }
 
-            if (_cache.TryGetValue(cacheKey, out CacheEntry oldItem))
+            if (_cache.TryGetValue(cacheKey, out CacheEntry? oldItem))
             {
                 _currentCacheBytes -= oldItem.SizeBytes;
                 _cache.Remove(cacheKey);
+                RemoveKeyFromCacheInsertOrder(cacheKey);
             }
 
             while (_currentCacheBytes + itemSize > MaxCacheBytes && _cacheInsertOrder.Count > 0)
             {
                 string oldestKey = _cacheInsertOrder.Dequeue();
 
-                if (_cache.TryGetValue(oldestKey, out CacheEntry oldestItem))
+                if (_cache.TryGetValue(oldestKey, out CacheEntry? oldestItem))
                 {
                     _cache.Remove(oldestKey);
                     _currentCacheBytes -= oldestItem.SizeBytes;
@@ -134,12 +160,7 @@ namespace DeezerServer
                 }
             }
 
-            _cache[cacheKey] = new CacheEntry
-            {
-                Html = html,
-                StatusCode = statusCode,
-                SizeBytes = itemSize
-            };
+            _cache[cacheKey] = newItem;
 
             _cacheInsertOrder.Enqueue(cacheKey);
             _currentCacheBytes += itemSize;
@@ -149,6 +170,59 @@ namespace DeezerServer
             );
 
             ServerStats.SetCacheState(_cache.Count, _currentCacheBytes);
+
+            return newItem;
+        }
+
+        private static void RemoveExpiredCacheItems(int requestId)
+        {
+            List<string> expiredKeys = new List<string>();
+
+            foreach (var item in _cache)
+            {
+                if (IsExpired(item.Value))
+                {
+                    expiredKeys.Add(item.Key);
+                }
+            }
+
+            foreach (string expiredKey in expiredKeys)
+            {
+                CacheEntry expiredItem = _cache[expiredKey];
+
+                _cache.Remove(expiredKey);
+                RemoveKeyFromCacheInsertOrder(expiredKey);
+                _currentCacheBytes -= expiredItem.SizeBytes;
+
+                ServerStats.CacheEviction();
+
+                Logger.Info($"Request {requestId} CACHE EXPIRED: {expiredKey}");
+            }
+
+            if (expiredKeys.Count > 0)
+            {
+                ServerStats.SetCacheState(_cache.Count, _currentCacheBytes);
+            }
+        }
+
+        private static void RemoveKeyFromCacheInsertOrder(string keyToRemove)
+        {
+            int count = _cacheInsertOrder.Count;
+
+            for (int i = 0; i < count; i++)
+            {
+                string key = _cacheInsertOrder.Dequeue();
+
+                if (key != keyToRemove)
+                {
+                    _cacheInsertOrder.Enqueue(key);
+                }
+            }
+        }
+
+        private static bool IsExpired(CacheEntry entry)
+        {
+            return DateTime.UtcNow - entry.CreatedAt >= CacheTtl;
         }
 
         private static string BuildCacheKey(string query)

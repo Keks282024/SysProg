@@ -1,18 +1,17 @@
 ﻿using System;
-using System.Threading;
+using System.Threading.Tasks;
 
 namespace DeezerServer
 {
     internal class Program
     {
-        static void Main(string[] args)
+        static async Task Main(string[] args)
         {
             Logger.Clear();
 
             Server server = new Server("http://localhost:5050/");
 
-            Thread listenerThread = new Thread(server.Start);
-            listenerThread.Start();
+            Task serverTask = server.StartAsync();
 
             Logger.Info("Server je pokrenut.");
             Logger.Info("Probaj u browseru: http://localhost:5050/search?q=coldplay");
@@ -23,7 +22,8 @@ namespace DeezerServer
             Logger.Info("Zaustavljanje servera...");
 
             server.Stop();
-            listenerThread.Join();
+
+            await serverTask;
 
             Logger.Info("Server je zaustavljen.");
         }
